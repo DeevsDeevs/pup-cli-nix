@@ -1,0 +1,38 @@
+name: Retry Runner
+
+on:
+  workflow_run: { workflows: [Build], types: [completed] }
+  workflow_dispatch:
+    inputs:
+      run_id: { required: true, type: string }
+      attempt: { required: false, type: string }
+      dry_run: { required: false, default: true, type: boolean }
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+       contains(fromJSON('["failure","cancelled"]'), github.event.workflow_run.conclusion) &&
+       github.event.workflow_run.run_attempt <= 3)
+    steps:
+      - name: Re-run failed jobs if no runner was acquired
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+          ATTEMPT: ${{ inputs.attempt || github.event.workflow_run.run_attempt }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          read -r attempt conclusion < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID${ATTEMPT:+/attempts/$ATTEMPT}" --jq '[.run_attempt, .conclusion] | @tsv')
+          [[ "$conclusion" =~ ^(failure|cancelled)$ ]] || { echo "Skip: conclusion=$conclusion"; exit 0; }
+          base=1
+          if [ "$attempt" -gt 1 ] && [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/1" --jq .conclusion)" = action_required ]; then base=2; fi
+          [ "$attempt" -lt $((base + 2)) ] || { echo "Skip: retry cap reached (attempt=$attempt base=$base)"; exit 0; }
+          ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled")] | length > 0 and all((.runner_id // 0) == 0 and ((.steps // []) | length) == 0)')
+          [ "$ok" = true ] || { echo "Skip: not a runner-acquisition failure"; exit 0; }
+          if [ "$DRY_RUN" = true ]; then echo "Dry run: would rerun failed jobs for $RUN_ID (attempt $attempt)"; exit 0; fi
+          gh run rerun "$RUN_ID" -R "$GITHUB_REPOSITORY" --failed
